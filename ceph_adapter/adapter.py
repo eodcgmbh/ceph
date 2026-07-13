@@ -1,23 +1,42 @@
 import json
 import os
-import subprocess as sp
-import uuid
-from abc import abstractmethod
-from enum import Enum
 from pathlib import Path
-from typing import Any, Optional, TypedDict, Union
+from typing import Any, TypedDict
 
 import boto3
 import fsspec
-
+from botocore.client import Config
+from botocore.exceptions import ClientError
+from botocore.handlers import validate_bucket_name
 from pydantic import SecretStr
-
 from typing_extensions import Self
 
 
 class CephAdapter:
-    """
-    This Adapter makes accessing and administrating buckets in ceph easy
+    """Convenience wrapper around boto3's S3 client for a Ceph RADOS Gateway.
+
+    Tenants
+    -------
+    Ceph RGW namespaces buckets per *tenant* and addresses a tenanted bucket as
+    ``"tenant:bucket"``. Every data/policy method therefore takes an optional
+    ``tenant_name``; when given, the adapter joins it to the bucket name via
+    :meth:`_combine_name`. When omitted, the bare bucket name is used and the
+    request resolves against the tenant of the authenticated credentials.
+
+    Note that *creating* a bucket (:meth:`create_user_bucket`) always happens in
+    the tenant of the authenticated credentials -- the S3 API does not let you
+    create a bucket inside an arbitrary tenant. There, ``tenant_name`` only
+    feeds the generated grant policy's principal ARN, not the create call.
+
+    Exceptions
+    ----------
+    Methods that reach the gateway may raise
+    :class:`botocore.exceptions.ClientError` (network failure, permission
+    denied, unknown bucket, ...). The bucket-lifecycle helpers
+    (:meth:`create_user_bucket`, :meth:`delete_user_bucket`,
+    :meth:`bucket_exists`) translate those into :class:`BucketError` so callers
+    can handle bucket problems without importing botocore. Individual method
+    docstrings note their specific failure modes.
     """
 
     def __call__(self, *args: Any, **kwargs: Any) -> Self:
@@ -26,10 +45,9 @@ class CephAdapter:
     def __init__(
         self,
         url: str,
-        access_key: Union[str, SecretStr],
-        secret_key: Union[str, SecretStr],
+        access_key: str | SecretStr,
+        secret_key: str | SecretStr,
     ):
-
         self.access_key = (
             access_key if isinstance(access_key, SecretStr) else SecretStr(access_key)
         )
@@ -42,6 +60,10 @@ class CephAdapter:
             aws_access_key_id=self.access_key.get_secret_value(),
             aws_secret_access_key=self.secret_key.get_secret_value(),
             endpoint_url=url,
+            # Ceph RGW is reached through a custom endpoint and addresses
+            # tenant buckets as ``tenant:bucket``; path-style addressing keeps
+            # the bucket name in the request path instead of the hostname.
+            config=Config(s3={"addressing_style": "path"}),
         )
 
         self.s3_session = boto3.Session(
@@ -49,12 +71,14 @@ class CephAdapter:
             aws_secret_access_key=self.secret_key.get_secret_value(),
         )
 
-        handlers = self.s3_client.meta.events._emitter._handlers
-
-        handlers_to_unregister = handlers.prefix_search("before-parameter-build.s3")
-        handler_to_unregister = handlers_to_unregister[0]
-        self.s3_client.meta.events._emitter.unregister(
-            "before-parameter-build.s3", handler_to_unregister
+        # Ceph tenant buckets ("tenant:bucket") contain a ":" which botocore's
+        # default ``validate_bucket_name`` handler rejects. Unregister that one
+        # handler by reference so the tenant-prefixed name reaches the gateway
+        # unchanged. Targeting the function directly (instead of unregistering
+        # whatever happens to be first in the internal handler list) keeps this
+        # stable across botocore releases.
+        self.s3_client.meta.events.unregister(
+            "before-parameter-build.s3", validate_bucket_name
         )
 
     def get_credentials(self):
@@ -70,21 +94,85 @@ class CephAdapter:
     def create_user_bucket(
         self, bucket_name: str = "", user_name: str = "", tenant_name: str = ""
     ) -> None:
-        self.s3_client.create_bucket(Bucket=bucket_name)
-        self._bucket_acl_private(bucket_name)
-        self.grant_bucket_to_user(user_name, bucket_name, tenant_name=tenant_name)
+        """Create a private bucket and grant a user full access to it.
+
+        The bucket is created in the tenant of the authenticated credentials
+        (the S3 API cannot create a bucket in another tenant), made private via
+        ACL, then a full-privileges policy is attached whose principal is
+        ``arn:aws:iam::{tenant_name}:user/{user_name}``.
+
+        Raises:
+            BucketError: if the bucket already exists or the gateway rejects
+                the create/acl/policy call.
+        """
+        if self.bucket_exists(bucket_name, tenant_name=tenant_name or None):
+            raise BucketError(f"Bucket '{bucket_name}' already exists")
+        try:
+            self.s3_client.create_bucket(Bucket=bucket_name)
+            self._bucket_acl_private(bucket_name)
+            self.grant_bucket_to_user(user_name, bucket_name, tenant_name=tenant_name)
+        except ClientError as err:
+            raise BucketError(
+                f"Could not create bucket '{bucket_name}': {err}"
+            ) from err
 
     def _bucket_acl_private(self, bucket_name: str = ""):
+        """Set a bucket's canned ACL to ``private``.
+
+        ``bucket_name`` must already be the fully resolved name (tenant prefix
+        applied by the caller if needed); this low-level helper does not combine
+        the tenant itself.
+        """
         self.s3_client.put_bucket_acl(ACL="private", Bucket=bucket_name)
 
-    def delete_user_bucket(self, bucket_name: str = ""):
-        self.s3_client.delete_bucket(Bucket=bucket_name)
+    def delete_user_bucket(self, bucket_name: str = "", tenant_name: str | None = None):
+        """Delete a bucket.
 
-    def bucket_exists(self, bucket_name: str = "") -> bool:
-        return bucket_name in self.list_buckets()
+        The bucket must be empty; Ceph (like S3) refuses to delete a
+        non-empty bucket.
+
+        Raises:
+            BucketError: if the bucket is missing, not empty, or the gateway
+                otherwise rejects the delete.
+        """
+        tenant_bucket_name = self._combine_name(
+            bucket_name=bucket_name, tenant_name=tenant_name
+        )
+        try:
+            self.s3_client.delete_bucket(Bucket=tenant_bucket_name)
+        except ClientError as err:
+            raise BucketError(
+                f"Could not delete bucket '{tenant_bucket_name}': {err}"
+            ) from err
+
+    def bucket_exists(
+        self, bucket_name: str = "", tenant_name: str | None = None
+    ) -> bool:
+        """Return whether a bucket exists and is reachable.
+
+        Uses a ``HEAD`` request so it works for tenant-addressed buckets, not
+        just the authenticated user's own listing.
+
+        Raises:
+            BucketError: on errors other than "not found" -- e.g. the bucket
+                exists but the credentials are not allowed to see it.
+        """
+        tenant_bucket_name = self._combine_name(
+            bucket_name=bucket_name, tenant_name=tenant_name
+        )
+        try:
+            self.s3_client.head_bucket(Bucket=tenant_bucket_name)
+            return True
+        except ClientError as err:
+            code = err.response.get("Error", {}).get("Code")
+            if code in ("404", "NoSuchBucket"):
+                return False
+            raise BucketError(
+                f"Could not check bucket '{tenant_bucket_name}': {err}"
+            ) from err
 
     def list_bucket_files(
-        self, bucket_name: str = "", tenant_name: str = None, verbose=False
+        self, bucket_name: str = "", tenant_name: str | None = None, verbose=False
     ):
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
@@ -114,7 +202,7 @@ class CephAdapter:
         bucket_name: str = "",
         file_path: str = "",
         path_in_bucket: str = "",
-        tenant_name: str = "    ",
+        tenant_name: str | None = None,
     ):
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
@@ -169,7 +257,7 @@ class CephAdapter:
         bucket_name: str = "",
         stream: Any = None,
         file_name: str = "",
-        tenant_name: str = None,
+        tenant_name: str | None = None,
     ):
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
@@ -197,7 +285,10 @@ class CephAdapter:
         self.s3_client.download_file(tenant_bucket_name, file_name, path)
 
     def download_stream(
-        self, bucket_name: str = "", file_name: str = "", tenant_name: str = None
+        self,
+        bucket_name: str = "",
+        file_name: str = "",
+        tenant_name: str | None = None,
     ):
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
@@ -206,11 +297,11 @@ class CephAdapter:
             "Body"
         ]
 
-    def get_bucket(self, bucket_name: str = "", tenant_name: str = None):
+    def get_bucket(self, bucket_name: str = "", tenant_name: str | None = None):
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
         )
-        return self.s3_client.get_bucket(tenant_bucket_name)
+        return self.s3_client.head_bucket(Bucket=tenant_bucket_name)
 
     def get_fsspec(self, bucket_name: str = ""):
         return fsspec.filesystem(
@@ -230,7 +321,7 @@ class CephAdapter:
         object_key,
         method="GET",
         expiration_time=3600,
-        tenant_name: str = None,
+        tenant_name: str | None = None,
     ):
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
@@ -247,8 +338,20 @@ class CephAdapter:
 
     # Policies
     def grant_policy_to_bucket(
-        self, bucket_name: str = "", policy_string: str = "", tenant_name: str = None
+        self,
+        bucket_name: str = "",
+        policy_string: str = "",
+        tenant_name: str | None = None,
     ):
+        """Attach a raw JSON policy string to a bucket.
+
+        ``policy_string`` is the serialized policy document (see
+        :class:`CephPolicyBuilder`).
+
+        Raises:
+            botocore.exceptions.ClientError: if the bucket does not exist or the
+                policy document is rejected.
+        """
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
         )
@@ -257,8 +360,18 @@ class CephAdapter:
         )
 
     def grant_bucket_to_user(
-        self, user_name: str, bucket_name: str = "", tenant_name=""
+        self, user_name: str, bucket_name: str = "", tenant_name: str = ""
     ):
+        """Attach a full-privileges policy for ``user_name`` to a bucket.
+
+        Intended for a bucket owned by the authenticated tenant: the policy is
+        attached to the bare bucket name while ``tenant_name`` scopes the
+        principal ARN (``arn:aws:iam::{tenant_name}:user/{user_name}``). Pass an
+        empty ``tenant_name`` for a user in the default (untenanted) namespace.
+
+        Raises:
+            botocore.exceptions.ClientError: if the policy cannot be attached.
+        """
         policy_str = (
             CephPolicyBuilder(f"BASIC_{bucket_name.upper()}_{tenant_name}_{user_name}")
             .add_users_full_privileges(
@@ -270,7 +383,15 @@ class CephAdapter:
             bucket_name=bucket_name, policy_string=json.dumps(policy_str)
         )
 
-    def describe_bucket_policy(self, bucket_name: str = "", tenant_name: str = None):
+    def describe_bucket_policy(
+        self, bucket_name: str = "", tenant_name: str | None = None
+    ):
+        """Return the bucket's attached policy as a parsed ``dict``.
+
+        Raises:
+            botocore.exceptions.ClientError: notably with code
+                ``NoSuchBucketPolicy`` when the bucket has no policy attached.
+        """
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
         )
@@ -283,8 +404,18 @@ class CephAdapter:
         self,
         bucket_name: str,
         object_names: list[str] = ["*"],
-        tenant_name: str = None,
+        tenant_name: str | None = None,
     ):
+        """Make (a subset of) a bucket's objects world-readable.
+
+        Keeps the bucket ACL private and instead attaches a policy that allows
+        ``s3:ListBucket`` and ``s3:GetObject`` for everyone (principal ``*``)
+        on ``object_names`` (default: all objects).
+
+        Raises:
+            botocore.exceptions.ClientError: if the bucket does not exist or the
+                acl/policy call is rejected.
+        """
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
         )
@@ -306,14 +437,15 @@ class CephAdapter:
         )
 
     @staticmethod
-    def _combine_name(bucket_name: str = "", tenant_name: str = None):
+    def _combine_name(bucket_name: str = "", tenant_name: str | None = None):
         tenant_name = f"{tenant_name}:" if tenant_name else ""
         return f"{tenant_name}{bucket_name}"
 
 
 class CephPolicyBuilder:
     """
-    The ceph policy builder is a handy tool for building s3 policies in a structured way.
+    The ceph policy builder is a handy tool for building s3 policies in a
+    structured way.
     It allows for the creation of policies that can be used to grant or deny access to
     various resources in an s3 bucket. The policy builder can be used to create policies
     for buckets, objects and users.
@@ -329,27 +461,25 @@ class CephPolicyBuilder:
     If the user parameter is '*', the policy will be granted to all users.
     """
 
-    class PolicyEntry(TypedDict):
-        Effect: bool
+    class PolicyEntry(TypedDict, total=False):
+        Sid: str
+        Effect: str
+        Principal: str | dict[str, Any]
         Action: list[str]
         Resource: list[str]
-        Condition: Optional[dict[str, Any]]
+        Condition: dict[str, Any]
 
     class Policy(TypedDict):
         Version: str
         Statement: list["CephPolicyBuilder.PolicyEntry"]
-
-    policy_name: str = ""
-
-    policy: Policy = {"Version": "2012-10-17", "Statement": []}
 
     @classmethod
     def make_policy_entry(
         cls,
         resource_names: list[str],
         actions: list[str],
-        conditions: dict[str, Any] = None,
-        tenant_users: str = list[tuple[str, str]],
+        conditions: dict[str, Any] | None = None,
+        tenant_users: str | list[tuple[str, str]] | None = None,
         allow: bool = True,
     ) -> PolicyEntry:
         if isinstance(tenant_users, list):
@@ -388,7 +518,7 @@ class CephPolicyBuilder:
     def add_users_read_privileges(
         self,
         bucket_name: str = "",
-        tenant_users: list[tuple[str, str]] = None,
+        tenant_users: list[tuple[str, str]] | None = None,
     ) -> Self:
         assert tenant_users is not None, "Users must be specified"
         return self.add_entry(
@@ -405,7 +535,7 @@ class CephPolicyBuilder:
     def add_users_write_privileges(
         self,
         bucket_name: str = "",
-        tenant_users: list[tuple[str, str]] = None,
+        tenant_users: list[tuple[str, str]] | None = None,
     ) -> Self:
         assert tenant_users is not None, "Users must be specified"
         return self.add_entry(
@@ -419,7 +549,9 @@ class CephPolicyBuilder:
         )
 
     def add_users_delete_privileges(
-        self, bucket_name: str = "", tenant_users: list[tuple[str, str]] = None
+        self,
+        bucket_name: str = "",
+        tenant_users: list[tuple[str, str]] | None = None,
     ) -> Self:
         assert tenant_users is not None, "Users must be specified"
         return self.add_entry(
@@ -433,7 +565,7 @@ class CephPolicyBuilder:
         )
 
     def add_users_full_privileges(
-        self, bucket_name: str, tenant_users: list[tuple[str, str]] = None
+        self, bucket_name: str, tenant_users: list[tuple[str, str]] | None = None
     ) -> Self:
         assert tenant_users is not None, "Users must be specified"
         return self.add_entry(
@@ -453,9 +585,9 @@ class CephPolicyBuilder:
         self,
         bucket_name: str,
         object_names: list[str] = ["*"],
-        privileges: Union[str, list[str]] = "s3:*",
-        conditions: dict[str, Any] = None,
-        tenant_users: list[tuple[str, str]] = None,
+        privileges: str | list[str] = "s3:*",
+        conditions: dict[str, Any] | None = None,
+        tenant_users: list[tuple[str, str]] | None = None,
         allow: bool = True,
     ) -> Self:
         self.policy["Statement"].append(
@@ -473,5 +605,12 @@ class CephPolicyBuilder:
         return self
 
 
-class bucketError(Exception):
-    pass
+class BucketError(Exception):
+    """Raised when a bucket-level operation cannot be completed.
+
+    Wraps the lower-level ``botocore.exceptions.ClientError`` with a
+    domain-specific type so callers can catch bucket problems (missing bucket,
+    name already taken, access denied on a tenant bucket, ...) without
+    depending on botocore internals. The original error is preserved as the
+    exception's ``__cause__`` (``raise ... from err``).
+    """
