@@ -79,8 +79,9 @@ inside an arbitrary tenant, so `create_user_bucket` always creates in the
 authenticated tenant, and there `tenant_name` only feeds the generated grant
 policy's principal ARN.
 
-`get_tenant()` is a best-effort helper that infers the current tenant name from
-existing buckets; treat it as experimental.
+`get_tenant()` returns the authenticated user's own tenant (or `""` if
+untenanted), read from the `Owner` of the `ListBuckets` response — so it needs
+neither an existing bucket nor any objects.
 
 ## Buckets and users
 

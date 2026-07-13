@@ -183,19 +183,22 @@ class CephAdapter:
             return []
         return [file["Key"] if not verbose else file for file in files["Contents"]]
 
-    def get_tenant(self):
-        """
-        This is an experimental function,
-        but in most cases of populated Tenants it should
-        return the proper tenant name.
+    def get_tenant(self) -> str:
+        """Return the tenant of the authenticated user (``""`` if untenanted).
+
+        Ceph encodes a tenanted user's canonical id as ``tenant$user`` and
+        reports it as the ``Owner`` of the ``ListBuckets`` response. Reading it
+        from there identifies the *requester* directly, so -- unlike inspecting
+        the owner of some object in an arbitrarily chosen bucket -- it needs
+        neither an existing bucket nor any objects in it.
 
         Returns:
-            Tenant Name: str
+            str: the tenant name, or ``""`` for a user in the default
+            (untenanted) namespace.
         """
-        first_or_default_bucket = self.s3_client.list_buckets()["Buckets"][0]["Name"]
-        return self.s3_client.list_objects(Bucket=first_or_default_bucket)["Contents"][
-            0
-        ]["Owner"]["ID"].split("$")[-1]
+        owner_id = self.s3_client.list_buckets().get("Owner", {}).get("ID", "")
+        tenant, separator, _user = owner_id.partition("$")
+        return tenant if separator else ""
 
     def upload_file(
         self,
