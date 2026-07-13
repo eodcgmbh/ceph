@@ -8,3 +8,9 @@ build/
 .ruff_cache/
 .coverage
 htmlcov/
+
+# Credentials / OpenStack app-credential openrc files (never commit these)
+*openrc*
+app-cred*
+*.pem
+*.key
