@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "ceph-adapter"
-version = "0.2.0"
+version = "1.0.0"
 description = "A python adapter for interacting with Ceph RADOS Gateway (S3) object storage"
 authors = ["rtmiz"]
 readme = "README.md"
