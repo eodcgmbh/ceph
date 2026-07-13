@@ -6,7 +6,9 @@ customisations directly. Anything that actually talks to Ceph is left to
 integration testing against a real RGW.
 """
 
+import pytest
 from botocore.handlers import validate_bucket_name
+from botocore.stub import Stubber
 from pydantic import SecretStr
 
 from ceph_adapter import CephAdapter
@@ -55,3 +57,28 @@ def test_combine_name():
     assert CephAdapter._combine_name("bucket", "acme") == "acme:bucket"
     assert CephAdapter._combine_name("bucket", None) == "bucket"
     assert CephAdapter._combine_name("bucket", "") == "bucket"
+
+
+@pytest.mark.parametrize(
+    "owner_id,expected",
+    [
+        ("acme$alice", "acme"),  # tenanted user -> tenant before "$"
+        ("alice", ""),  # untenanted user -> empty tenant
+        ("", ""),  # no owner id at all
+    ],
+)
+def test_get_tenant_parses_owner_id(owner_id, expected):
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response(
+            "list_buckets",
+            {"Buckets": [], "Owner": {"ID": owner_id, "DisplayName": "x"}},
+        )
+        assert adapter.get_tenant() == expected
+
+
+def test_get_tenant_handles_missing_owner():
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response("list_buckets", {"Buckets": []})
+        assert adapter.get_tenant() == ""
