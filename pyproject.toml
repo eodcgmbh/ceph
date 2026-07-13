@@ -1,9 +1,10 @@
 [tool.poetry]
-name = "ceph"
+name = "ceph-adapter"
 version = "0.1.0"
-description = "A python adapter for interacting with ceph S3 object storage"
+description = "A python adapter for interacting with Ceph RADOS Gateway (S3) object storage"
 authors = ["Gerald Irsiegler"]
 readme = "README.md"
+packages = [{ include = "ceph_adapter" }]
 
 [tool.poetry.dependencies]
 python = "^3.10"
@@ -11,6 +12,13 @@ boto3 = "^1.39.3"
 fsspec = "^2025.5.1"
 pydantic = "^2.11.7"
 
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.2.0"
+ruff = "^0.5.0"
+black = "^24.4.0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["poetry-core"]
