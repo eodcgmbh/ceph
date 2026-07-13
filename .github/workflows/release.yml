@@ -39,10 +39,10 @@ jobs:
 
       - name: Check tag matches package version
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="${GITHUB_REF_NAME#v}"   # tolerate an optional leading "v"
           version="$(poetry version --short)"
           if [ "$tag" != "$version" ]; then
-            echo "::error::Tag '$tag' does not match pyproject version '$version'"
+            echo "::error::Tag '${GITHUB_REF_NAME}' does not match pyproject version '$version'"
             exit 1
           fi
 
