@@ -23,7 +23,7 @@ class CephAdapter:
     :meth:`_combine_name`. When omitted, the bare bucket name is used and the
     request resolves against the tenant of the authenticated credentials.
 
-    Note that *creating* a bucket (:meth:`create_user_bucket`) always happens in
+    Note that *creating* a bucket (:meth:`create_bucket`) always happens in
     the tenant of the authenticated credentials -- the S3 API does not let you
     create a bucket inside an arbitrary tenant. There, ``tenant_name`` only
     feeds the generated grant policy's principal ARN, not the create call.
@@ -33,7 +33,7 @@ class CephAdapter:
     Methods that reach the gateway may raise
     :class:`botocore.exceptions.ClientError` (network failure, permission
     denied, unknown bucket, ...). The bucket-lifecycle helpers
-    (:meth:`create_user_bucket`, :meth:`delete_user_bucket`,
+    (:meth:`create_bucket`, :meth:`delete_bucket`,
     :meth:`bucket_exists`) translate those into :class:`BucketError` so callers
     can handle bucket problems without importing botocore. Individual method
     docstrings note their specific failure modes.
@@ -71,12 +71,7 @@ class CephAdapter:
             aws_secret_access_key=self.secret_key.get_secret_value(),
         )
 
-        # Ceph tenant buckets ("tenant:bucket") contain a ":" which botocore's
-        # default ``validate_bucket_name`` handler rejects. Unregister that one
-        # handler by reference so the tenant-prefixed name reaches the gateway
-        # unchanged. Targeting the function directly (instead of unregistering
-        # whatever happens to be first in the internal handler list) keeps this
-        # stable across botocore releases.
+        # Unregister validate_bucket_name as ":" is rejected in standard S3
         self.s3_client.meta.events.unregister(
             "before-parameter-build.s3", validate_bucket_name
         )
@@ -91,15 +86,19 @@ class CephAdapter:
     def list_buckets(self) -> list[str]:
         return [bucket["Name"] for bucket in self.s3_client.list_buckets()["Buckets"]]
 
-    def create_user_bucket(
-        self, bucket_name: str = "", user_name: str = "", tenant_name: str = ""
+    def create_bucket(
+        self,
+        bucket_name: str = "",
+        grant_user: str | None = None,
+        tenant_name: str = "",
     ) -> None:
-        """Create a private bucket and grant a user full access to it.
+        """Create a private bucket, optionally granting a user full access.
 
         The bucket is created in the tenant of the authenticated credentials
-        (the S3 API cannot create a bucket in another tenant), made private via
-        ACL, then a full-privileges policy is attached whose principal is
-        ``arn:aws:iam::{tenant_name}:user/{user_name}``.
+        (the S3 API cannot create a bucket in another tenant) and made private
+        via ACL. If ``grant_user`` is given, a full-privileges policy is then
+        attached whose principal is
+        ``arn:aws:iam::{tenant_name}:user/{grant_user}``.
 
         Raises:
             BucketError: if the bucket already exists or the gateway rejects
@@ -110,7 +109,10 @@ class CephAdapter:
         try:
             self.s3_client.create_bucket(Bucket=bucket_name)
             self._bucket_acl_private(bucket_name)
-            self.grant_bucket_to_user(user_name, bucket_name, tenant_name=tenant_name)
+            if grant_user:
+                self.grant_bucket_to_user(
+                    grant_user, bucket_name, tenant_name=tenant_name
+                )
         except ClientError as err:
             raise BucketError(
                 f"Could not create bucket '{bucket_name}': {err}"
@@ -125,7 +127,7 @@ class CephAdapter:
         """
         self.s3_client.put_bucket_acl(ACL="private", Bucket=bucket_name)
 
-    def delete_user_bucket(self, bucket_name: str = "", tenant_name: str | None = None):
+    def delete_bucket(self, bucket_name: str = "", tenant_name: str | None = None):
         """Delete a bucket.
 
         The bucket must be empty; Ceph (like S3) refuses to delete a
@@ -171,17 +173,37 @@ class CephAdapter:
                 f"Could not check bucket '{tenant_bucket_name}': {err}"
             ) from err
 
-    def list_bucket_files(
+    def list_files(
         self, bucket_name: str = "", tenant_name: str | None = None, verbose=False
     ):
+        """List every object in a bucket, following pagination.
+
+        S3/Ceph returns objects a page (1000 keys) at a time; this transparently
+        walks all pages so buckets with more than 1000 objects are returned in
+        full instead of being silently truncated to the first page.
+
+        Args:
+            verbose: when True, return the full per-object metadata dicts
+                instead of just the key strings.
+
+        Returns:
+            list: object keys (or metadata dicts when ``verbose``); ``[]`` for
+            an empty bucket.
+
+        Raises:
+            botocore.exceptions.ClientError: e.g. ``NoSuchBucket`` if the bucket
+                does not exist.
+        """
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
         )
 
-        files = self.s3_client.list_objects(Bucket=tenant_bucket_name)
-        if "Contents" not in files:
-            return []
-        return [file["Key"] if not verbose else file for file in files["Contents"]]
+        paginator = self.s3_client.get_paginator("list_objects")
+        files = []
+        for page in paginator.paginate(Bucket=tenant_bucket_name):
+            for obj in page.get("Contents", []):
+                files.append(obj if verbose else obj["Key"])
+        return files
 
     def get_tenant(self) -> str:
         """Return the tenant of the authenticated user (``""`` if untenanted).
@@ -199,6 +221,62 @@ class CephAdapter:
         owner_id = self.s3_client.list_buckets().get("Owner", {}).get("ID", "")
         tenant, separator, _user = owner_id.partition("$")
         return tenant if separator else ""
+
+    def describe_bucket(
+        self, bucket_name: str = "", tenant_name: str | None = None
+    ) -> dict:
+        """Return a small summary of a bucket for quick sanity checks.
+
+        Surfaces the four things that make "why is this bucket empty / not what
+        I expect?" answerable at a glance -- most usefully, the ``url`` next to
+        ``empty`` makes a wrong-endpoint mix-up (e.g. an old vs. new gateway
+        holding same-named buckets) obvious immediately.
+
+        The emptiness check is cheap: it fetches at most one key rather than
+        counting every object.
+
+        Returns:
+            dict: with keys
+                ``url`` -- the S3 endpoint this adapter talks to;
+                ``name`` -- the bucket name as passed;
+                ``resolved`` -- the tenant-combined name sent to the gateway;
+                ``owner`` -- the bucket owner id ("tenant$user"), or ``None``
+                if the caller is not allowed to read the ACL;
+                ``empty`` -- whether the bucket holds no objects.
+
+        Raises:
+            BucketError: if the bucket does not exist or cannot be reached.
+        """
+        resolved = self._combine_name(bucket_name=bucket_name, tenant_name=tenant_name)
+
+        try:
+            self.s3_client.head_bucket(Bucket=resolved)
+        except ClientError as err:
+            code = err.response.get("Error", {}).get("Code")
+            if code in ("404", "NoSuchBucket"):
+                raise BucketError(
+                    f"Bucket '{resolved}' not found on {self.url}"
+                ) from err
+            raise BucketError(
+                f"Could not reach bucket '{resolved}' on {self.url}: {err}"
+            ) from err
+
+        try:
+            owner = self.s3_client.get_bucket_acl(Bucket=resolved)["Owner"]["ID"]
+        except ClientError:
+            # We can reach the bucket (head succeeded) but may lack permission
+            # to read its ACL -- report the owner as unknown rather than fail.
+            owner = None
+
+        listing = self.s3_client.list_objects_v2(Bucket=resolved, MaxKeys=1)
+
+        return {
+            "url": self.url,
+            "name": bucket_name,
+            "resolved": resolved,
+            "owner": owner,
+            "empty": listing.get("KeyCount", 0) == 0,
+        }
 
     def upload_file(
         self,
@@ -300,13 +378,22 @@ class CephAdapter:
             "Body"
         ]
 
-    def get_bucket(self, bucket_name: str = "", tenant_name: str | None = None):
+    def head_bucket(self, bucket_name: str = "", tenant_name: str | None = None):
+        """Return the raw ``HEAD`` bucket response (metadata / response headers).
+
+        Use :meth:`bucket_exists` for a boolean check or :meth:`describe_bucket`
+        for a friendly summary; this is the low-level metadata call.
+
+        Raises:
+            botocore.exceptions.ClientError: e.g. a 404 if the bucket does not
+                exist or is not accessible.
+        """
         tenant_bucket_name = self._combine_name(
             bucket_name=bucket_name, tenant_name=tenant_name
         )
         return self.s3_client.head_bucket(Bucket=tenant_bucket_name)
 
-    def get_fsspec(self, bucket_name: str = ""):
+    def get_filesystem(self, bucket_name: str = ""):
         return fsspec.filesystem(
             "s3",
             anon=False,
@@ -321,7 +408,7 @@ class CephAdapter:
     def get_signed_url(
         self,
         bucket_name,
-        object_key,
+        file_name,
         method="GET",
         expiration_time=3600,
         tenant_name: str | None = None,
@@ -333,7 +420,7 @@ class CephAdapter:
         method = f"{method.lower()}_object"
         signed_url = self.s3_client.generate_presigned_url(
             ClientMethod=method,
-            Params={"Bucket": tenant_bucket_name, "Key": object_key},
+            Params={"Bucket": tenant_bucket_name, "Key": file_name},
             ExpiresIn=expiration_time,
         )
 
@@ -403,7 +490,7 @@ class CephAdapter:
             self.s3_client.get_bucket_policy(Bucket=tenant_bucket_name)["Policy"]
         )
 
-    def set_bucket_public_readonly_access(
+    def set_bucket_public_readonly(
         self,
         bucket_name: str,
         object_names: list[str] = ["*"],
