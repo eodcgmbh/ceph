@@ -100,8 +100,70 @@ ceph.delete_bucket("reports", tenant_name="acme")  # bucket must be empty
 bucket.
 
 `describe_bucket("reports", tenant_name="acme")` returns a small summary —
-`{"url", "name", "resolved", "owner", "empty"}` — handy for a quick sanity
-check (seeing `url` next to `empty` makes a wrong-endpoint mix-up obvious).
+`{"url", "name", "resolved", "owner", "object_count", "bytes_used", "empty"}`.
+It's handy for a quick sanity check (seeing `url` next to `empty` makes a
+wrong-endpoint mix-up obvious), and `object_count` / `bytes_used` come straight
+from Ceph's `x-rgw-*` `HEAD` headers — an **O(1)** way to see how much data a
+bucket holds, no object listing required:
+
+```python
+info = ceph.describe_bucket("coverage-maps")
+print(info["object_count"], info["bytes_used"])   # 260  1342013096
+
+# Pass unit= to get the size in KB/MB/GB/TB (1000-based) or KiB/MiB/GiB/...
+# (1024-based); bytes_used is always kept raw alongside.
+ceph.describe_bucket("coverage-maps", unit="GB")["size"]    # 1.342013096
+ceph.describe_bucket("coverage-maps", unit="GiB")["size"]   # 1.2498470917...
+```
+
+(`object_count` / `bytes_used` are `None` on gateways that don't send those
+headers, e.g. AWS or older RGW.) The same `unit=` argument works on
+`stat_file`, and `CephAdapter.convert_bytes(n, "GB")` is exposed as a
+standalone helper.
+
+### Quotas (max size)
+
+`get_quota(bucket, tenant_name=None, unit="B")` reports the limits Ceph
+applies, read from the same `HEAD` headers (`-1`/unset → `None`, meaning "no
+limit"):
+
+```python
+ceph.get_quota("coverage-maps", unit="GiB")
+# {'bucket_max_bytes': None,          # no per-bucket size cap
+#  'bucket_max_objects': None,
+#  'user_max_bytes': 1073741824000,   # shared across the user's buckets
+#  'user_max_objects': None,
+#  'max_buckets': 1000,
+#  'bucket_max': None,                # bucket_max_bytes in `unit`
+#  'user_max': 1000.0,                # user_max_bytes in `unit` (GiB)
+#  'unit': 'GiB'}
+```
+
+There are two independent quotas: a **per-bucket** cap and a **per-user** cap
+that the user's buckets share. The effective ceiling for one bucket is the
+per-bucket quota when set, otherwise it's bounded by the shared user quota. The
+raw `*_max_bytes` values are always kept; `bucket_max` / `user_max` are those
+converted to `unit`.
+
+### Quotas (max size)
+
+`get_quota(bucket, tenant_name=None)` reports the limits Ceph applies, read
+from the same `HEAD` headers (`-1`/unset → `None`, meaning "no limit"):
+
+```python
+ceph.get_quota("coverage-maps")
+# {'bucket_max_bytes': None,          # no per-bucket size cap
+#  'bucket_max_objects': None,
+#  'user_max_bytes': 1073741824000,   # 1000 GiB, shared across the user's buckets
+#  'user_max_objects': None,
+#  'max_buckets': 1000}
+```
+
+There are two independent quotas: a **per-bucket** cap and a **per-user** cap
+that the user's buckets share. The effective ceiling for one bucket is the
+per-bucket quota when set, otherwise it's bounded by the shared user quota.
+Byte values are raw — format with `convert_bytes`
+(e.g. `ceph.convert_bytes(q["user_max_bytes"], "GiB")` → `1000.0`).
 
 ## Objects
 
@@ -113,7 +175,8 @@ check (seeing `url` next to `empty` makes a wrong-endpoint mix-up obvious).
 | `download_file(bucket, file_name, path, tenant_name)` | Download to a local path |
 | `download_stream(bucket, file_name, tenant_name)` | Return a streaming body |
 | `delete_file(bucket, file_name, tenant_name)` | Delete an object |
-| `list_files(bucket, tenant_name, verbose)` | List keys (or full metadata when `verbose=True`), paginated |
+| `list_files(bucket, tenant_name, verbose)` | List keys, paginated; `verbose=True` returns full metadata dicts (`Size`, `LastModified`, `ETag`, …) |
+| `stat_file(bucket, file_name, tenant_name, unit)` | Metadata for one object without downloading it: `{bytes, size, unit, last_modified, content_type, etag, metadata}` |
 | `get_signed_url(bucket, file_name, method, expiration_time, tenant_name)` | Presigned URL |
 | `get_filesystem(bucket)` | An `fsspec` S3 filesystem bound to these credentials |
 

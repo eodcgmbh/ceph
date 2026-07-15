@@ -123,7 +123,10 @@ def test_list_files_verbose_returns_metadata():
     assert result == [{"Key": "a", "Size": 5}]
 
 
-def test_describe_bucket():
+def test_describe_bucket_without_rgw_headers_falls_back_to_listing():
+    """No x-rgw-* headers (e.g. AWS/older RGW): counts are None and emptiness
+    is derived from a one-key listing.
+    """
     adapter = make_adapter()
     with Stubber(adapter.s3_client) as stubber:
         stubber.add_response("head_bucket", {})
@@ -139,8 +142,44 @@ def test_describe_bucket():
         "name": "bucket",
         "resolved": "acme:bucket",
         "owner": "acme$alice",
+        "object_count": None,
+        "bytes_used": None,
+        "size": None,
+        "unit": "B",
         "empty": True,
     }
+
+
+def test_describe_bucket_uses_rgw_usage_headers():
+    """When Ceph returns x-rgw-* headers, object_count/bytes_used are populated
+    and emptiness is derived from the count -- no listing call is made.
+    """
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response(
+            "head_bucket",
+            {
+                "ResponseMetadata": {
+                    "HTTPHeaders": {
+                        "x-rgw-object-count": "260",
+                        "x-rgw-bytes-used": "1342013096",
+                    }
+                }
+            },
+        )
+        stubber.add_response(
+            "get_bucket_acl",
+            {"Owner": {"ID": "acme$alice", "DisplayName": "x"}, "Grants": []},
+        )
+        # deliberately no list_objects_v2 stub: it must not be called
+        info = adapter.describe_bucket(bucket_name="bucket", unit="GB")
+        stubber.assert_no_pending_responses()
+
+    assert info["object_count"] == 260
+    assert info["bytes_used"] == 1342013096
+    assert info["size"] == 1342013096 / 1000**3
+    assert info["unit"] == "GB"
+    assert info["empty"] is False
 
 
 def test_describe_bucket_owner_forbidden_is_none():
@@ -207,3 +246,106 @@ def test_create_bucket_existing_raises():
         stubber.add_response("head_bucket", {})  # exists -> True
         with pytest.raises(BucketError):
             adapter.create_bucket(bucket_name="taken")
+
+
+def test_stat_file():
+    import datetime
+
+    adapter = make_adapter()
+    when = datetime.datetime(2025, 6, 17, 10, 28, 31, tzinfo=datetime.timezone.utc)
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response(
+            "head_object",
+            {
+                "ContentLength": 18624770,
+                "LastModified": when,
+                "ContentType": "binary/octet-stream",
+                "ETag": '"a5a9"',
+                "Metadata": {"foo": "bar"},
+            },
+        )
+        info = adapter.stat_file(bucket_name="bucket", file_name="k.tif", unit="MB")
+
+    assert info == {
+        "bytes": 18624770,
+        "size": 18624770 / 1000**2,
+        "unit": "MB",
+        "last_modified": when,
+        "content_type": "binary/octet-stream",
+        "etag": '"a5a9"',
+        "metadata": {"foo": "bar"},
+    }
+
+
+@pytest.mark.parametrize(
+    "num_bytes,unit,expected",
+    [
+        (1500, "B", 1500),  # bytes unchanged, stays int
+        (1000, "KB", 1.0),
+        (1000, "kb", 1.0),  # case-insensitive
+        (1024, "KiB", 1.0),
+        (1342013096, "GB", 1342013096 / 1000**3),
+        (2 * 1024**3, "GiB", 2.0),
+        (None, "GB", None),  # None passes through
+    ],
+)
+def test_convert_bytes(num_bytes, unit, expected):
+    assert CephAdapter.convert_bytes(num_bytes, unit) == expected
+
+
+def test_convert_bytes_rejects_unknown_unit():
+    with pytest.raises(ValueError):
+        CephAdapter.convert_bytes(1000, "furlongs")
+
+
+def test_get_quota_parses_headers_and_maps_unlimited_to_none():
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response(
+            "head_bucket",
+            {
+                "ResponseMetadata": {
+                    "HTTPHeaders": {
+                        "x-rgw-quota-bucket-size": "-1",  # unlimited -> None
+                        "x-rgw-quota-bucket-objects": "-1",
+                        "x-rgw-quota-user-size": "1073741824000",
+                        "x-rgw-quota-user-objects": "-1",
+                        "x-rgw-quota-max-buckets": "1000",
+                    }
+                }
+            },
+        )
+        quota = adapter.get_quota(bucket_name="bucket", unit="GiB")
+
+    assert quota == {
+        "bucket_max_bytes": None,
+        "bucket_max_objects": None,
+        "user_max_bytes": 1073741824000,
+        "user_max_objects": None,
+        "max_buckets": 1000,
+        "bucket_max": None,  # no per-bucket cap -> None even with a unit
+        "user_max": 1000.0,  # 1073741824000 / 1024**3
+        "unit": "GiB",
+    }
+
+
+def test_get_quota_no_headers_all_none():
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response("head_bucket", {})
+        quota = adapter.get_quota(bucket_name="bucket")
+    # every limit is None; unit defaults to "B"
+    assert quota["unit"] == "B"
+    assert all(v is None for k, v in quota.items() if k != "unit")
+
+
+def test_get_quota_missing_bucket_raises():
+    from ceph_adapter import BucketError
+
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_client_error(
+            "head_bucket", service_error_code="404", http_status_code=404
+        )
+        with pytest.raises(BucketError):
+            adapter.get_quota(bucket_name="nope")
