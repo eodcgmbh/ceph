@@ -82,3 +82,128 @@ def test_get_tenant_handles_missing_owner():
     with Stubber(adapter.s3_client) as stubber:
         stubber.add_response("list_buckets", {"Buckets": []})
         assert adapter.get_tenant() == ""
+
+
+def test_list_files_follows_pagination():
+    """A bucket with more than one page of objects must be returned in full,
+    not truncated to the first 1000-key page.
+    """
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response(
+            "list_objects",
+            {
+                "Contents": [{"Key": "a"}, {"Key": "b"}],
+                "IsTruncated": True,
+                "NextMarker": "b",
+            },
+        )
+        stubber.add_response(
+            "list_objects",
+            {"Contents": [{"Key": "c"}], "IsTruncated": False},
+        )
+        assert adapter.list_files(bucket_name="bucket") == ["a", "b", "c"]
+
+
+def test_list_files_empty():
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response("list_objects", {"IsTruncated": False})
+        assert adapter.list_files(bucket_name="bucket") == []
+
+
+def test_list_files_verbose_returns_metadata():
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response(
+            "list_objects",
+            {"Contents": [{"Key": "a", "Size": 5}], "IsTruncated": False},
+        )
+        result = adapter.list_files(bucket_name="bucket", verbose=True)
+    assert result == [{"Key": "a", "Size": 5}]
+
+
+def test_describe_bucket():
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response("head_bucket", {})
+        stubber.add_response(
+            "get_bucket_acl",
+            {"Owner": {"ID": "acme$alice", "DisplayName": "x"}, "Grants": []},
+        )
+        stubber.add_response("list_objects_v2", {"KeyCount": 0})
+        info = adapter.describe_bucket(bucket_name="bucket", tenant_name="acme")
+
+    assert info == {
+        "url": "http://localhost:9000",
+        "name": "bucket",
+        "resolved": "acme:bucket",
+        "owner": "acme$alice",
+        "empty": True,
+    }
+
+
+def test_describe_bucket_owner_forbidden_is_none():
+    """head succeeds but the caller may not read the ACL -> owner is None,
+    not an error (mirrors the real "list but not read" situation).
+    """
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response("head_bucket", {})
+        stubber.add_client_error(
+            "get_bucket_acl", service_error_code="AccessDenied", http_status_code=403
+        )
+        stubber.add_response("list_objects_v2", {"KeyCount": 1})
+        info = adapter.describe_bucket(bucket_name="bucket")
+
+    assert info["owner"] is None
+    assert info["empty"] is False
+
+
+def test_describe_bucket_missing_raises_bucketerror():
+    from ceph_adapter import BucketError
+
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_client_error(
+            "head_bucket", service_error_code="404", http_status_code=404
+        )
+        with pytest.raises(BucketError):
+            adapter.describe_bucket(bucket_name="nope")
+
+
+def test_create_bucket_without_grant_skips_policy():
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        # bucket_exists -> head_bucket 404 -> False
+        stubber.add_client_error(
+            "head_bucket", service_error_code="404", http_status_code=404
+        )
+        stubber.add_response("create_bucket", {})
+        stubber.add_response("put_bucket_acl", {})
+        # no put_bucket_policy expected when grant_user is None
+        adapter.create_bucket(bucket_name="new")
+        stubber.assert_no_pending_responses()
+
+
+def test_create_bucket_with_grant_attaches_policy():
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_client_error(
+            "head_bucket", service_error_code="404", http_status_code=404
+        )
+        stubber.add_response("create_bucket", {})
+        stubber.add_response("put_bucket_acl", {})
+        stubber.add_response("put_bucket_policy", {})
+        adapter.create_bucket(bucket_name="new", grant_user="alice", tenant_name="acme")
+        stubber.assert_no_pending_responses()
+
+
+def test_create_bucket_existing_raises():
+    from ceph_adapter import BucketError
+
+    adapter = make_adapter()
+    with Stubber(adapter.s3_client) as stubber:
+        stubber.add_response("head_bucket", {})  # exists -> True
+        with pytest.raises(BucketError):
+            adapter.create_bucket(bucket_name="taken")

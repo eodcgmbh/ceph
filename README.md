@@ -65,7 +65,7 @@ Ceph namespaces buckets per **tenant** and addresses a tenanted bucket as
 
 ```python
 # Address a bucket that lives under the "acme" tenant
-ceph.list_bucket_files(bucket_name="reports", tenant_name="acme")
+ceph.list_files(bucket_name="reports", tenant_name="acme")
 ceph.upload_file("reports", "./q3.pdf", tenant_name="acme")
 ```
 
@@ -75,7 +75,7 @@ ceph.upload_file("reports", "./q3.pdf", tenant_name="acme")
   against the tenant of the authenticated credentials.
 
 **Creating** a bucket is the one exception: the S3 API cannot create a bucket
-inside an arbitrary tenant, so `create_user_bucket` always creates in the
+inside an arbitrary tenant, so `create_bucket` always creates in the
 authenticated tenant, and there `tenant_name` only feeds the generated grant
 policy's principal ARN.
 
@@ -87,15 +87,21 @@ neither an existing bucket nor any objects.
 
 ```python
 # Create a private bucket and grant a user full access in one call
-ceph.create_user_bucket(bucket_name="reports", user_name="alice", tenant_name="acme")
+ceph.create_bucket(bucket_name="reports", grant_user="alice", tenant_name="acme")
 
 ceph.bucket_exists("reports", tenant_name="acme")   # -> bool (HEAD-based)
-ceph.delete_user_bucket("reports", tenant_name="acme")  # bucket must be empty
+ceph.delete_bucket("reports", tenant_name="acme")  # bucket must be empty
 ```
 
-`create_user_bucket` creates the bucket, sets its ACL to `private`, and attaches
-a full-privileges (`ListBucket`/`GetObject`/`PutObject`/`DeleteObject`) policy
-whose principal is `arn:aws:iam::acme:user/alice`.
+`create_bucket` creates the bucket, sets its ACL to `private`, and — when
+`grant_user` is given — attaches a full-privileges
+(`ListBucket`/`GetObject`/`PutObject`/`DeleteObject`) policy whose principal is
+`arn:aws:iam::acme:user/alice`. Omit `grant_user` to just create a private
+bucket.
+
+`describe_bucket("reports", tenant_name="acme")` returns a small summary —
+`{"url", "name", "resolved", "owner", "empty"}` — handy for a quick sanity
+check (seeing `url` next to `empty` makes a wrong-endpoint mix-up obvious).
 
 ## Objects
 
@@ -107,9 +113,9 @@ whose principal is `arn:aws:iam::acme:user/alice`.
 | `download_file(bucket, file_name, path, tenant_name)` | Download to a local path |
 | `download_stream(bucket, file_name, tenant_name)` | Return a streaming body |
 | `delete_file(bucket, file_name, tenant_name)` | Delete an object |
-| `list_bucket_files(bucket, tenant_name, verbose)` | List keys (or full metadata when `verbose=True`) |
-| `get_signed_url(bucket, object_key, method, expiration_time, tenant_name)` | Presigned URL |
-| `get_fsspec(bucket)` | An `fsspec` S3 filesystem bound to these credentials |
+| `list_files(bucket, tenant_name, verbose)` | List keys (or full metadata when `verbose=True`), paginated |
+| `get_signed_url(bucket, file_name, method, expiration_time, tenant_name)` | Presigned URL |
+| `get_filesystem(bucket)` | An `fsspec` S3 filesystem bound to these credentials |
 
 ## Bucket policies
 
@@ -150,7 +156,7 @@ Convenience shortcut for public content:
 
 ```python
 # Keeps the bucket ACL private, publishes objects via a public GetObject policy
-ceph.set_bucket_public_readonly_access("assets", object_names=["*"], tenant_name="acme")
+ceph.set_bucket_public_readonly("assets", object_names=["*"], tenant_name="acme")
 
 # Inspect what is currently attached
 print(ceph.describe_bucket_policy("assets", tenant_name="acme"))
@@ -159,7 +165,7 @@ print(ceph.describe_bucket_policy("assets", tenant_name="acme"))
 ## Error handling
 
 - **`BucketError`** — raised by the bucket-lifecycle helpers
-  (`create_user_bucket`, `delete_user_bucket`, `bucket_exists`) so you can catch
+  (`create_bucket`, `delete_bucket`, `bucket_exists`) so you can catch
   bucket problems (already exists, missing, not empty, forbidden) without
   importing botocore. The underlying error is preserved as `__cause__`.
 - **`botocore.exceptions.ClientError`** — surfaced directly by the object and
@@ -171,7 +177,7 @@ print(ceph.describe_bucket_policy("assets", tenant_name="acme"))
 from ceph_adapter import BucketError
 
 try:
-    ceph.create_user_bucket("reports", "alice", "acme")
+    ceph.create_bucket("reports", grant_user="alice", tenant_name="acme")
 except BucketError as err:
     print("bucket op failed:", err)
 ```
