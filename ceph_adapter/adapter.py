@@ -178,9 +178,6 @@ class CephAdapter:
     ):
         """List every object in a bucket, following pagination.
 
-        S3/Ceph returns objects a page (1000 keys) at a time; this transparently
-        walks all pages so buckets with more than 1000 objects are returned in
-        full instead of being silently truncated to the first page.
 
         Args:
             verbose: when True, return the full per-object metadata dicts
@@ -208,11 +205,6 @@ class CephAdapter:
     def get_tenant(self) -> str:
         """Return the tenant of the authenticated user (``""`` if untenanted).
 
-        Ceph encodes a tenanted user's canonical id as ``tenant$user`` and
-        reports it as the ``Owner`` of the ``ListBuckets`` response. Reading it
-        from there identifies the *requester* directly, so -- unlike inspecting
-        the owner of some object in an arbitrarily chosen bucket -- it needs
-        neither an existing bucket nor any objects in it.
 
         Returns:
             str: the tenant name, or ``""`` for a user in the default
@@ -222,35 +214,55 @@ class CephAdapter:
         tenant, separator, _user = owner_id.partition("$")
         return tenant if separator else ""
 
-    def describe_bucket(
-        self, bucket_name: str = "", tenant_name: str | None = None
-    ) -> dict:
-        """Return a small summary of a bucket for quick sanity checks.
+    # Decimal (SI) units are 1000-based; the "*iB" units are 1024-based.
+    _BYTE_UNITS = {
+        "B": 1,
+        "KB": 1000,
+        "MB": 1000**2,
+        "GB": 1000**3,
+        "TB": 1000**4,
+        "PB": 1000**5,
+        "KIB": 1024,
+        "MIB": 1024**2,
+        "GIB": 1024**3,
+        "TIB": 1024**4,
+        "PIB": 1024**5,
+    }
 
-        Surfaces the four things that make "why is this bucket empty / not what
-        I expect?" answerable at a glance -- most usefully, the ``url`` next to
-        ``empty`` makes a wrong-endpoint mix-up (e.g. an old vs. new gateway
-        holding same-named buckets) obvious immediately.
+    @classmethod
+    def convert_bytes(
+        cls, num_bytes: int | None, unit: str = "B"
+    ) -> int | float | None:
+        """Convert a byte count into ``unit``.
 
-        The emptiness check is cheap: it fetches at most one key rather than
-        counting every object.
+        Args:
+            num_bytes: the value in bytes (``None`` is passed through as
+                ``None``).
+            unit: one of ``B``, ``KB``/``MB``/``GB``/``TB``/``PB`` (1000-based)
+                or ``KiB``/``MiB``/``GiB``/``TiB``/``PiB`` (1024-based),
+                case-insensitive.
 
         Returns:
-            dict: with keys
-                ``url`` -- the S3 endpoint this adapter talks to;
-                ``name`` -- the bucket name as passed;
-                ``resolved`` -- the tenant-combined name sent to the gateway;
-                ``owner`` -- the bucket owner id ("tenant$user"), or ``None``
-                if the caller is not allowed to read the ACL;
-                ``empty`` -- whether the bucket holds no objects.
+            the count in ``unit`` -- an ``int`` for ``B`` (unchanged), otherwise
+            a ``float``; ``None`` if ``num_bytes`` is ``None``.
 
         Raises:
-            BucketError: if the bucket does not exist or cannot be reached.
+            ValueError: if ``unit`` is not a recognised size unit.
         """
-        resolved = self._combine_name(bucket_name=bucket_name, tenant_name=tenant_name)
+        factor = cls._BYTE_UNITS.get(unit.upper())
+        if factor is None:
+            raise ValueError(
+                f"Unknown size unit {unit!r}; choose from "
+                f"{', '.join(cls._BYTE_UNITS)}"
+            )
+        if num_bytes is None:
+            return None
+        return num_bytes if factor == 1 else num_bytes / factor
 
+    def _head_bucket_or_raise(self, resolved: str) -> dict:
+        """``head_bucket`` the resolved name, mapping failures to BucketError."""
         try:
-            self.s3_client.head_bucket(Bucket=resolved)
+            return self.s3_client.head_bucket(Bucket=resolved)
         except ClientError as err:
             code = err.response.get("Error", {}).get("Code")
             if code in ("404", "NoSuchBucket"):
@@ -261,6 +273,97 @@ class CephAdapter:
                 f"Could not reach bucket '{resolved}' on {self.url}: {err}"
             ) from err
 
+    def get_quota(
+        self,
+        bucket_name: str = "",
+        tenant_name: str | None = None,
+        unit: str = "B",
+    ) -> dict:
+        """Return the size / object quotas that apply to a bucket.
+
+        Args:
+            unit: size unit for the ``bucket_max`` / ``user_max`` fields (see
+                :meth:`convert_bytes`); the raw byte values are always kept as
+                ``bucket_max_bytes`` / ``user_max_bytes``.
+
+        Returns:
+            dict: ``{bucket_max_bytes, bucket_max_objects, user_max_bytes,
+            user_max_objects, max_buckets, bucket_max, user_max, unit}``. Size /
+            object values are ints or ``None`` for "no limit" (``-1`` or an
+            absent header); ``bucket_max`` / ``user_max`` are the byte caps
+            expressed in ``unit``.
+
+        Raises:
+            BucketError: if the bucket does not exist or cannot be reached.
+            ValueError: if ``unit`` is not a recognised size unit.
+        """
+        resolved = self._combine_name(bucket_name=bucket_name, tenant_name=tenant_name)
+        head = self._head_bucket_or_raise(resolved)
+        headers = head.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+
+        def _limit(name: str) -> int | None:
+            try:
+                value = int(headers[name])
+            except (KeyError, TypeError, ValueError):
+                return None
+            return None if value < 0 else value
+
+        bucket_max_bytes = _limit("x-rgw-quota-bucket-size")
+        user_max_bytes = _limit("x-rgw-quota-user-size")
+        return {
+            "bucket_max_bytes": bucket_max_bytes,
+            "bucket_max_objects": _limit("x-rgw-quota-bucket-objects"),
+            "user_max_bytes": user_max_bytes,
+            "user_max_objects": _limit("x-rgw-quota-user-objects"),
+            "max_buckets": _limit("x-rgw-quota-max-buckets"),
+            "bucket_max": self.convert_bytes(bucket_max_bytes, unit),
+            "user_max": self.convert_bytes(user_max_bytes, unit),
+            "unit": unit,
+        }
+
+    def describe_bucket(
+        self,
+        bucket_name: str = "",
+        tenant_name: str | None = None,
+        unit: str = "B",
+    ) -> dict:
+        """Return a small summary of a bucket for quick sanity checks.
+
+        Args:
+            unit: size unit for the ``size`` field (see :meth:`convert_bytes`);
+                defaults to bytes.
+
+        Returns:
+            dict: with keys
+                ``url`` -- the S3 endpoint this adapter talks to;
+                ``name`` -- the bucket name as passed;
+                ``resolved`` -- the tenant-combined name sent to the gateway;
+                ``owner`` -- the bucket owner id ("tenant$user"), or ``None``
+                if the caller is not allowed to read the ACL;
+                ``object_count`` -- number of objects, or ``None`` if unknown;
+                ``bytes_used`` -- total bytes stored, or ``None`` if unknown;
+                ``size`` -- ``bytes_used`` expressed in ``unit`` (``None`` if
+                unknown);
+                ``unit`` -- the unit ``size`` is given in;
+                ``empty`` -- whether the bucket holds no objects.
+
+        Raises:
+            BucketError: if the bucket does not exist or cannot be reached.
+            ValueError: if ``unit`` is not a recognised size unit.
+        """
+        resolved = self._combine_name(bucket_name=bucket_name, tenant_name=tenant_name)
+        head = self._head_bucket_or_raise(resolved)
+        headers = head.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+
+        def _header_int(name: str) -> int | None:
+            try:
+                return int(headers[name])
+            except (KeyError, TypeError, ValueError):
+                return None
+
+        object_count = _header_int("x-rgw-object-count")
+        bytes_used = _header_int("x-rgw-bytes-used")
+
         try:
             owner = self.s3_client.get_bucket_acl(Bucket=resolved)["Owner"]["ID"]
         except ClientError:
@@ -268,14 +371,65 @@ class CephAdapter:
             # to read its ACL -- report the owner as unknown rather than fail.
             owner = None
 
-        listing = self.s3_client.list_objects_v2(Bucket=resolved, MaxKeys=1)
+        if object_count is not None:
+            empty = object_count == 0
+        else:
+            listing = self.s3_client.list_objects_v2(Bucket=resolved, MaxKeys=1)
+            empty = listing.get("KeyCount", 0) == 0
 
         return {
             "url": self.url,
             "name": bucket_name,
             "resolved": resolved,
             "owner": owner,
-            "empty": listing.get("KeyCount", 0) == 0,
+            "object_count": object_count,
+            "bytes_used": bytes_used,
+            "size": self.convert_bytes(bytes_used, unit),
+            "unit": unit,
+            "empty": empty,
+        }
+
+    def stat_file(
+        self,
+        bucket_name: str = "",
+        file_name: str = "",
+        tenant_name: str | None = None,
+        unit: str = "B",
+    ) -> dict:
+        """Return metadata for a single object without downloading it.
+
+        A thin wrapper around ``HEAD object``.
+
+        Args:
+            unit: size unit for the ``size`` field (see :meth:`convert_bytes`);
+                defaults to bytes. The raw byte count is always available as
+                ``bytes``.
+
+        Returns:
+            dict: ``{bytes, size, unit, last_modified, content_type, etag,
+            metadata}`` where ``bytes`` is the raw object size, ``size`` the
+            same value expressed in ``unit``, ``last_modified`` a timezone-aware
+            ``datetime``, and ``metadata`` the user-defined ``x-amz-meta-*``
+            key/value dict.
+
+        Raises:
+            botocore.exceptions.ClientError: e.g. a 404 if the object does not
+                exist, or 403 if the caller is not permitted to read it.
+            ValueError: if ``unit`` is not a recognised size unit.
+        """
+        tenant_bucket_name = self._combine_name(
+            bucket_name=bucket_name, tenant_name=tenant_name
+        )
+        head = self.s3_client.head_object(Bucket=tenant_bucket_name, Key=file_name)
+        size_bytes = head.get("ContentLength")
+        return {
+            "bytes": size_bytes,
+            "size": self.convert_bytes(size_bytes, unit),
+            "unit": unit,
+            "last_modified": head.get("LastModified"),
+            "content_type": head.get("ContentType"),
+            "etag": head.get("ETag"),
+            "metadata": head.get("Metadata", {}),
         }
 
     def upload_file(
